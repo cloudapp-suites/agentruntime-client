@@ -1,0 +1,184 @@
+# -*- coding: utf-8 -*-
+"""Client configuration resolved from arguments and environment variables."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Any, Dict, Mapping, Optional
+from urllib.parse import urlparse
+
+from .errors import ConfigurationError
+
+ENV_URL = "AGENTRUNTIME_URL"
+ENV_API_KEY = "AGENTRUNTIME_API_KEY"
+ENV_WORKSPACE_ID = "AGENTRUNTIME_WORKSPACE_ID"
+ENV_TIMEOUT = "AGENTRUNTIME_TIMEOUT"
+ENV_MAX_RETRIES = "AGENTRUNTIME_MAX_RETRIES"
+
+DEFAULT_TIMEOUT = 60.0
+DEFAULT_MAX_RETRIES = 2
+DEFAULT_USER_AGENT = "apasara-agentruntime-python/0.1.0"
+
+_REDACTED = "***"
+
+
+def _positive_float(name: str, raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be a number, got {raw!r}") from exc
+    if value <= 0:
+        raise ConfigurationError(f"{name} must be greater than 0, got {value}")
+    return value
+
+
+def _non_negative_int(name: str, raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < 0:
+        raise ConfigurationError(f"{name} must not be negative, got {value}")
+    return value
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """Immutable client configuration.
+
+    Args:
+        url: Platform entry point, e.g. ``https://agentruntime.com``.
+        api_key: Platform API key sent as ``Authorization: Bearer``.
+        workspace_id: Optional workspace scope forwarded as ``X-Workspace-Id``.
+        timeout: Per-request timeout for platform native endpoints, seconds.
+        max_retries: Retry budget for idempotent platform native requests.
+        default_headers: Extra headers added to every platform native request.
+        user_agent: Overrides the default ``User-Agent``.
+        allow_insecure: Permit a plain ``http://`` URL (local debugging only).
+        proxy: Proxy URL handed to the underlying HTTP client.
+        verify: TLS verification setting handed to the underlying HTTP client.
+    """
+
+    url: str
+    api_key: str
+    workspace_id: Optional[str] = None
+    timeout: float = DEFAULT_TIMEOUT
+    max_retries: int = DEFAULT_MAX_RETRIES
+    default_headers: Mapping[str, str] = field(default_factory=dict)
+    user_agent: str = DEFAULT_USER_AGENT
+    allow_insecure: bool = False
+    proxy: Optional[str] = None
+    verify: Any = True
+
+    def __post_init__(self) -> None:
+        if not self.url or not isinstance(self.url, str):
+            raise ConfigurationError("url is required")
+        parsed = urlparse(self.url)
+        if parsed.scheme not in ("https", "http"):
+            raise ConfigurationError(
+                f"url must be an http(s) URL, got {self.url!r}"
+            )
+        if parsed.scheme == "http" and not self.allow_insecure:
+            raise ConfigurationError(
+                "plain http URLs are rejected; pass allow_insecure=True for "
+                "local debugging"
+            )
+        if not self.api_key or not isinstance(self.api_key, str):
+            raise ConfigurationError(
+                "api_key is required (argument or AGENTRUNTIME_API_KEY)"
+            )
+        if self.timeout <= 0:
+            raise ConfigurationError("timeout must be greater than 0")
+        if self.max_retries < 0:
+            raise ConfigurationError("max_retries must not be negative")
+
+    @property
+    def base_url(self) -> str:
+        """The entry point without a trailing slash."""
+        return self.url.rstrip("/")
+
+    def headers(self) -> Dict[str, str]:
+        """Headers applied to every platform native request."""
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": self.user_agent,
+            "Accept": "application/json",
+        }
+        if self.workspace_id:
+            headers["X-Workspace-Id"] = self.workspace_id
+        headers.update(dict(self.default_headers))
+        return headers
+
+    def redacted(self) -> Dict[str, Any]:
+        """Configuration without secrets, safe for logs and ``repr``."""
+        return {
+            "url": self.url,
+            "api_key": _REDACTED,
+            "workspace_id": self.workspace_id,
+            "timeout": self.timeout,
+            "max_retries": self.max_retries,
+            "allow_insecure": self.allow_insecure,
+        }
+
+    @classmethod
+    def resolve(
+        cls,
+        url: Optional[str] = None,
+        api_key: Optional[str] = None,
+        *,
+        workspace_id: Optional[str] = None,
+        timeout: Optional[float] = None,
+        max_retries: Optional[int] = None,
+        default_headers: Optional[Mapping[str, str]] = None,
+        user_agent: Optional[str] = None,
+        allow_insecure: bool = False,
+        proxy: Optional[str] = None,
+        verify: Any = True,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> "RuntimeConfig":
+        """Merge explicit arguments over environment variables and defaults."""
+        environment: Mapping[str, str] = os.environ if env is None else env
+
+        resolved_url = url or environment.get(ENV_URL) or ""
+        resolved_key = api_key or environment.get(ENV_API_KEY) or ""
+        resolved_workspace = workspace_id or environment.get(ENV_WORKSPACE_ID)
+
+        resolved_timeout = timeout
+        if resolved_timeout is None:
+            raw = environment.get(ENV_TIMEOUT)
+            resolved_timeout = _positive_float(ENV_TIMEOUT, raw) if raw else DEFAULT_TIMEOUT
+
+        resolved_retries = max_retries
+        if resolved_retries is None:
+            raw = environment.get(ENV_MAX_RETRIES)
+            resolved_retries = (
+                _non_negative_int(ENV_MAX_RETRIES, raw) if raw else DEFAULT_MAX_RETRIES
+            )
+
+        return cls(
+            url=resolved_url,
+            api_key=resolved_key,
+            workspace_id=resolved_workspace,
+            timeout=float(resolved_timeout),
+            max_retries=int(resolved_retries),
+            default_headers=dict(default_headers or {}),
+            user_agent=user_agent or DEFAULT_USER_AGENT,
+            allow_insecure=allow_insecure,
+            proxy=proxy,
+            verify=verify,
+        )
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging helper
+        return f"RuntimeConfig({self.redacted()!r})"
+
+
+__all__ = [
+    "DEFAULT_MAX_RETRIES",
+    "DEFAULT_TIMEOUT",
+    "ENV_API_KEY",
+    "ENV_MAX_RETRIES",
+    "ENV_TIMEOUT",
+    "ENV_URL",
+    "ENV_WORKSPACE_ID",
+    "RuntimeConfig",
+]
