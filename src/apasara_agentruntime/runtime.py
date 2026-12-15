@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""The unified entry point: one client, six capability namespaces."""
+"""The unified entry point: one client, seven capability namespaces."""
 from __future__ import annotations
 
 import threading
@@ -11,6 +11,7 @@ from .services.browser import BrowserService
 from .services.code_interpreter import CodeInterpreterService
 from .services.gateway import GatewayService
 from .services.identity import IdentityService
+from .services.memory import MemoryService
 from .services.otel import OtelService
 from .services.sandbox import SandboxService
 from .transport import Transport
@@ -24,9 +25,10 @@ class AgentRuntime:
         >>> sandbox = runtime.sandbox.create(template="base")
         >>> browser = runtime.browser.create(template="browser")
         >>> otel = runtime.otel.get(cluster_id="cluster-1")
+        >>> memory = runtime.memory.getClient()
 
     Modules are created lazily, so importing and constructing the client never
-    pulls in the E2B or AgentScope packages.
+    pulls in the E2B, AgentScope or mem0 packages.
     """
 
     def __init__(
@@ -155,6 +157,11 @@ class AgentRuntime:
     def gateway(self) -> GatewayService:
         """MCP gateways, targets and sessions."""
         return self._service("gateway", GatewayService)
+
+    @property
+    def memory(self) -> MemoryService:
+        """Memories through mem0-compatible endpoints (native ``mem0.MemoryClient``)."""
+        return self._service("memory", MemoryService)
 
     # ── lifecycle ───────────────────────────────────────────────────
 

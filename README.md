@@ -1,13 +1,14 @@
 # apasara-agentruntime
 
-面向 Agent Runtime 平台的统一 Python SDK：一个客户端，六个能力命名空间。
+面向 Agent Runtime 平台的统一 Python SDK：一个客户端，七个能力命名空间。
 
 - `sandbox`：直接透传官方 `e2b` SDK，返回原生 `e2b.Sandbox`
 - `browser` / `codeinter`：直接复用官方 `agentscope-runtime` 沙箱类，返回原生 `BrowserSandbox` / `BaseSandbox` 子类
 - `otel`：封装 OpenTelemetry，导出平台下发的 OTLP 端点与凭证
 - `identity` / `gateway`：命名参考 Amazon Bedrock AgentCore，报文为平台原生
+- `memory`：直接透传官方 `mem0` SDK，`getClient()` 返回原生 `mem0.MemoryClient`
 
-SDK 不自造数据面协议：E2B 与 AgentScope 的控制面、数据面都由各自官方 SDK 直连平台端点，本包只负责端点发现、凭证注入与错误收敛。
+SDK 不自造数据面协议：E2B、AgentScope 与 mem0 的控制面、数据面都由各自官方 SDK 直连平台端点，本包只负责端点发现、凭证注入与错误收敛。
 
 ## 安装
 
@@ -15,6 +16,7 @@ SDK 不自造数据面协议：E2B 与 AgentScope 的控制面、数据面都由
 pip install apasara-agentruntime                 # 含 e2b、agentscope-runtime
 pip install 'apasara-agentruntime[otel]'          # OpenTelemetry 导出
 pip install 'apasara-agentruntime[mcp]'           # Gateway MCP 会话
+pip install 'apasara-agentruntime[memory]'        # mem0 记忆
 pip install 'apasara-agentruntime[all]'
 ```
 
@@ -124,6 +126,23 @@ with runtime.gateway.session(gateway.id, bearer_token="<jwt>") as session:
 
 入站鉴权必须显式给出：开放网关写 `auth=runtime.gateway.auth.none()`，省略会直接报错，不会静默创建公网端点。
 
+### 7. 记忆（mem0 原生）
+
+```python
+memory = runtime.memory.getClient()          # 原生 mem0.MemoryClient
+
+memory.add([{"role": "user", "content": "我偏好深色模式"}], user_id="u_1001")
+hits = memory.search("界面偏好", filters={"user_id": "u_1001"})
+page = memory.get_all(filters={"user_id": "u_1001"})
+memory.update(hits["results"][0]["id"], text="偏好深色模式与紧凑布局")
+memory.history(hits["results"][0]["id"])
+memory.delete_all(filters={"user_id": "u_1001"})
+```
+
+作用域沿用 mem0 规则：`add` 用顶层 `user_id` / `agent_id` / `app_id` / `run_id`，`search` 与 `get_all` 必须写进 `filters`，写成顶层参数 mem0 会直接抛 `ValueError`。
+
+平台 host 来自 bootstrap，不会回退到 mem0 官方服务；未安装 `mem0ai` 时抛带安装提示的 `NotSupportedError`。首次导入 mem0 前 SDK 会把 `MEM0_TELEMETRY` 设为 `false`（用户已显式设置则保留），关闭默认开启的 PostHog 上报。
+
 ## 端点发现
 
 用户只配置 `url` 与 `api_key`，其余端点由 `GET /v1/sdk/config` 下发：
@@ -148,7 +167,8 @@ with runtime.gateway.session(gateway.id, bearer_token="<jwt>") as session:
   },
   "otel": {"base_url": "https://agentruntime.com/v1/otel"},
   "identity": {"base_url": "https://agentruntime.com/v1/identity"},
-  "gateway": {"base_url": "https://agentruntime.com/v1/gateways"}
+  "gateway": {"base_url": "https://agentruntime.com/v1/gateways"},
+  "memory": {"mode": "mem0", "host": "https://agentruntime.com/_mem0"}
 }
 ```
 
@@ -192,3 +212,4 @@ python3.13 -m venv .venv
 - 同步优先：E2B 提供异步入口，AgentScope 沙箱与平台原生模块目前只有同步接口
 - OTel 仅接通 `traces` 信号；`metrics` / `logs` 需平台与 SDK 后续版本
 - Identity / Gateway 仅在操作命名上对齐 AgentCore，不兼容 boto3 报文与 SigV4
+- Memory 只承诺核心读写（add / search / get_all / get / update / delete / delete_all / history / users）；导出、画像、项目配置、批量、webhook 等按 mem0 原生错误透出

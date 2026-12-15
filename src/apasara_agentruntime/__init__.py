@@ -12,6 +12,9 @@ Modules
     OpenTelemetry configuration for platform observability clusters.
 ``identity`` / ``gateway``
     Workload identities, credential providers, MCP gateways and targets.
+``memory``
+    mem0-compatible memories; ``runtime.memory.getClient()`` returns a native
+    ``mem0.MemoryClient``.
 """
 from __future__ import annotations
 

@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "apasara-agentruntime"
 version = "0.1.0"
-description = "Unified AgentRuntime SDK: E2B-compatible sandbox, AgentScope-compatible browser/code interpreter, OTel observability, identity and gateway."
+description = "Unified AgentRuntime SDK: E2B-compatible sandbox, AgentScope-compatible browser/code interpreter, OTel observability, identity, gateway and mem0-compatible memory."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "AgentRuntime" }]
-keywords = ["agent", "runtime", "sandbox", "browser", "otel", "mcp"]
+keywords = ["agent", "runtime", "sandbox", "browser", "otel", "mcp", "memory", "mem0"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
@@ -36,11 +36,12 @@ otel = [
     "opentelemetry-exporter-otlp-proto-grpc>=1.25",
 ]
 mcp = ["mcp>=1.13", "anyio>=4.4"]
+memory = ["mem0ai>=2.2,<3"]
 dev = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
 ]
-all = ["apasara-agentruntime[otel,mcp]"]
+all = ["apasara-agentruntime[otel,mcp,memory]"]
 
 [project.urls]
 Homepage = "https://github.com/agentruntime/agentruntime-client"

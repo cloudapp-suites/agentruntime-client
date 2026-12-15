@@ -37,6 +37,7 @@ BOOTSTRAP_PAYLOAD: Dict[str, Any] = {
     "otel": {"base_url": "https://agentruntime.test/v1/otel"},
     "identity": {"base_url": "https://agentruntime.test/v1/identity"},
     "gateway": {"base_url": "https://agentruntime.test/v1/gateways"},
+    "memory": {"mode": "mem0", "host": "https://agentruntime.test/_mem0"},
 }
 
 
@@ -400,6 +401,49 @@ def fake_agentscope(monkeypatch: pytest.MonkeyPatch) -> Dict[str, Any]:
     monkeypatch.setattr(as_adapter, "load_sandbox_class", lambda name: classes[name])
     as_adapter._MANAGED_CACHE.clear()
     return {"manager": FakeSandboxManager, "classes": classes}
+
+
+# ── fake mem0 ───────────────────────────────────────────────────────
+
+
+class FakeMem0Client:
+    """Stand-in for ``mem0.MemoryClient``, mirroring its client injection."""
+
+    instances: List[Dict[str, Any]] = []
+    #: Set to simulate a failing constructor-time ``GET /v1/ping/``.
+    ping_error: Optional[BaseException] = None
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        host: Optional[str] = None,
+        client: Optional[httpx.Client] = None,
+    ) -> None:
+        FakeMem0Client.instances.append(
+            {"api_key": api_key, "host": host, "client": client}
+        )
+        self.api_key = api_key
+        self.host = host
+        self.client = client
+        if client is not None:
+            client.base_url = httpx.URL(host)
+            client.headers["Authorization"] = f"Token {api_key}"
+        if FakeMem0Client.ping_error is not None:
+            raise FakeMem0Client.ping_error
+
+
+@pytest.fixture
+def fake_mem0(monkeypatch: pytest.MonkeyPatch) -> FakeMem0Client:
+    """Patch the lazy ``mem0`` import with an in-process fake."""
+    from apasara_agentruntime.upstream import mem0 as mem0_adapter
+
+    FakeMem0Client.instances.clear()
+    FakeMem0Client.ping_error = None
+
+    module = types.ModuleType("mem0")
+    module.MemoryClient = FakeMem0Client
+    monkeypatch.setattr(mem0_adapter, "load_mem0_module", lambda: module)
+    return FakeMem0Client
 
 
 def future(minutes: int = 30) -> str:

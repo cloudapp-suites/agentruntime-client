@@ -23,6 +23,7 @@ BOOTSTRAP_PATH = "/v1/sdk/config"
 SANDBOX_MODE_E2B = "e2b"
 BROWSER_MODE_AGENTSCOPE = "agentscope"
 CODE_MODE_AGENTSCOPE = "agentscope"
+MEMORY_MODE_MEM0 = "mem0"
 
 
 def _parse_datetime(value: Any) -> Optional[datetime]:
@@ -66,6 +67,14 @@ class ModuleEndpointConfig(_Model):
     base_url: Optional[str] = None
 
 
+class Mem0EndpointConfig(_Model):
+    """Where the mem0-compatible memory API is served."""
+
+    mode: str = MEMORY_MODE_MEM0
+    host: Optional[str] = None
+    api_key: Optional[str] = None
+
+
 class BootstrapConfig(_Model):
     """Parsed ``GET /v1/sdk/config`` response."""
 
@@ -75,6 +84,7 @@ class BootstrapConfig(_Model):
     otel: Optional[ModuleEndpointConfig] = None
     identity: Optional[ModuleEndpointConfig] = None
     gateway: Optional[ModuleEndpointConfig] = None
+    memory: Optional[Mem0EndpointConfig] = None
     expires_at: Optional[datetime] = None
 
     @classmethod
@@ -178,6 +188,26 @@ class BootstrapLoader:
         endpoint = getattr(config, module, None)
         return getattr(endpoint, "base_url", None) if endpoint else None
 
+    def require_mem0(self) -> Mem0EndpointConfig:
+        """Return the memory config or explain why the module is unavailable."""
+        config = self.get()
+        endpoint = config.memory
+        if endpoint is None:
+            raise ConfigurationError(
+                "the platform did not publish a memory endpoint in bootstrap"
+            )
+        if endpoint.mode != MEMORY_MODE_MEM0:
+            raise ConfigurationError(
+                f"memory mode {endpoint.mode!r} is not supported by this SDK "
+                f"version (expected {MEMORY_MODE_MEM0!r}); no silent fallback"
+            )
+        if not endpoint.host:
+            raise ConfigurationError(
+                "memory bootstrap is missing host; the SDK never falls back to "
+                "the public mem0 API"
+            )
+        return endpoint
+
     def _now(self) -> Optional[datetime]:
         if self._clock is None:
             return None
@@ -186,9 +216,11 @@ class BootstrapLoader:
 
 __all__ = [
     "BOOTSTRAP_PATH",
+    "MEMORY_MODE_MEM0",
     "AgentScopeEndpointConfig",
     "BootstrapConfig",
     "BootstrapLoader",
+    "Mem0EndpointConfig",
     "ModuleEndpointConfig",
     "SandboxEndpointConfig",
 ]

@@ -5,7 +5,7 @@
 
     export AGENTRUNTIME_URL=https://agentruntime.com
     export AGENTRUNTIME_API_KEY=sk-xxxxxx
-    python examples/quickstart.py [sandbox|browser|code|otel|identity|gateway ...]
+    python examples/quickstart.py [sandbox|browser|code|otel|identity|gateway|memory ...]
 
 不带参数时依次演示全部模块；每个模块独立 try/except，平台未开通某能力时不会中断整体演示。
 凭证只从环境变量读取，不写入代码与日志。
@@ -79,6 +79,17 @@ def demo_gateway(runtime: AgentRuntime) -> None:
         print("target:", target.id, target.name, target.kind)
 
 
+def demo_memory(runtime: AgentRuntime) -> None:
+    memory = runtime.memory.getClient()
+    user_id = os.environ.get("AGENTRUNTIME_MEMORY_USER", "u_1001")
+    try:
+        memory.add([{"role": "user", "content": "我偏好深色模式"}], user_id=user_id)
+        print("search:", memory.search("界面偏好", filters={"user_id": user_id}))
+        print("all:", memory.get_all(filters={"user_id": user_id}))
+    except Exception as exc:  # mem0 原生异常（ValueError / httpx）按原样透出
+        print(f"{type(exc).__name__}: {exc}")
+
+
 DEMOS = {
     "sandbox": demo_sandbox,
     "browser": demo_browser,
@@ -86,6 +97,7 @@ DEMOS = {
     "otel": demo_otel,
     "identity": demo_identity,
     "gateway": demo_gateway,
+    "memory": demo_memory,
 }
 
 
