@@ -16,6 +16,13 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
 
+class OtelSamplerModel(_Model):
+    """Sampler configured by the platform for trace collection."""
+
+    name: str
+    arg: Optional[float] = None
+
+
 class OtelClusterModel(_Model):
     """Payload of ``GET /v1/otel/clusters/{cluster_id}``."""
 
@@ -24,6 +31,7 @@ class OtelClusterModel(_Model):
     endpoint: str
     headers: Dict[str, str] = Field(default_factory=dict)
     signals: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    sampler: Optional[OtelSamplerModel] = None
     expires_at: Optional[datetime] = None
 
     def signal_endpoint(self, signal: str) -> str:

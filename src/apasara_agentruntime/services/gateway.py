@@ -7,15 +7,25 @@ an accidentally public gateway cannot be created by omission.
 """
 from __future__ import annotations
 
+import inspect
 import threading
-from typing import Any, Dict, Iterator, List, Optional, Sequence
+from datetime import timedelta
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
+from urllib.parse import urlparse
+
+import httpx
 
 from ..bootstrap import BootstrapLoader
 from ..config import RuntimeConfig
-from ..errors import ConfigurationError, NotSupportedError, ValidationError
+from ..errors import (
+    ConfigurationError,
+    NotSupportedError,
+    RequestTimeoutError,
+    ValidationError,
+)
 from ..models import GatewayModel, TargetModel
 from ..pagination import Page, iter_pages, page_from_payload, split_list_params
-from ..transport import Transport
+from ..transport import Transport, inject_trace_context
 
 DEFAULT_GATEWAY_PATH = "/v1/gateways"
 
@@ -28,6 +38,50 @@ MCP_INSTALL_HINT = (
     "gateway.session() needs the MCP client; install with: "
     "pip install 'apasara-agentruntime[mcp]'"
 )
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+class _GatewayTracingAuth(httpx.Auth):
+    """Adds the current per-call trace headers to outbound requests."""
+
+    def __init__(self, holder: Callable[[], Dict[str, str]]) -> None:
+        self._holder = holder
+
+    def _apply(self, request: httpx.Request) -> None:
+        for key, value in self._holder().items():
+            request.headers[key] = value
+
+    def sync_auth_flow(self, request: httpx.Request):
+        self._apply(request)
+        yield request
+
+    async def async_auth_flow(self, request: httpx.Request):
+        self._apply(request)
+        yield request
+
+
+def _no_redirect_http_client_factory(
+    headers: Optional[Dict[str, str]] = None,
+    timeout: Any = None,
+    auth: Any = None,
+    **kwargs: Any,
+) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        headers=headers,
+        timeout=timeout if timeout is not None else httpx.Timeout(60.0),
+        auth=auth,
+        follow_redirects=False,
+        max_redirects=0,
+    )
 
 
 class _Unset:
@@ -316,10 +370,15 @@ class GatewaySession:
         self._url = url
         self._headers = dict(headers or {})
         self._timeout = timeout
+        self._portal_cm: Any = None
         self._portal: Any = None
         self._transport_cm: Any = None
         self._session_cm: Any = None
         self._session: Any = None
+        self._fail_after: Any = None
+        self._trace_headers: Dict[str, str] = {}
+        self._auth: Optional[_GatewayTracingAuth] = None
+        self._call_lock = threading.Lock()
         self._closed = False
 
     @property
@@ -328,16 +387,30 @@ class GatewaySession:
 
     def __enter__(self) -> "GatewaySession":
         try:
+            from anyio import fail_after
             from anyio.from_thread import start_blocking_portal
             from mcp import ClientSession
             from mcp.client.streamable_http import streamablehttp_client
         except ImportError as exc:  # pragma: no cover - depends on extras
             raise NotSupportedError(MCP_INSTALL_HINT) from exc
 
-        self._portal = start_blocking_portal()
+        self._fail_after = fail_after
+        self._auth = _GatewayTracingAuth(lambda: dict(self._trace_headers))
+        base_headers = dict(self._headers)
+        inject_trace_context(base_headers)
+        transport_kwargs: Dict[str, Any] = {}
+        if _supports_kwarg(streamablehttp_client, "auth"):
+            transport_kwargs["auth"] = self._auth
+        if _supports_kwarg(streamablehttp_client, "httpx_client_factory"):
+            transport_kwargs["httpx_client_factory"] = _no_redirect_http_client_factory
+
+        self._portal_cm = start_blocking_portal()
+        self._portal = self._portal_cm.__enter__()
         try:
             self._transport_cm = self._portal.wrap_async_context_manager(
-                streamablehttp_client(self._url, headers=self._headers or None)
+                streamablehttp_client(
+                    self._url, headers=base_headers or None, **transport_kwargs
+                )
             )
             read_stream, write_stream, _get_session_id = self._transport_cm.__enter__()
             self._session_cm = self._portal.wrap_async_context_manager(
@@ -352,18 +425,45 @@ class GatewaySession:
 
     def list_tools(self) -> Any:
         """List the tools the gateway exposes."""
-        return self._call("list_tools")
+        return self._invoke(
+            lambda: self._session.list_tools(), timeout=self._timeout
+        )
 
     def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Any:
         """Call one gateway tool."""
         if not name or not isinstance(name, str):
             raise ValidationError("tool name is required")
-        return self._call("call_tool", name, arguments or {})
+        timeout = self._timeout
+        read_timeout = timedelta(seconds=timeout) if timeout is not None else None
+        return self._invoke(
+            lambda: self._session.call_tool(
+                name, arguments or {}, read_timeout_seconds=read_timeout
+            ),
+            timeout=timeout,
+        )
 
-    def _call(self, method: str, *args: Any) -> Any:
+    def _invoke(self, factory: Callable[[], Any], *, timeout: Optional[float]) -> Any:
         if self._closed or self._session is None or self._portal is None:
             raise ConfigurationError("gateway session is not open")
-        return self._portal.call(getattr(self._session, method), *args)
+        with self._call_lock:
+            trace_headers: Dict[str, str] = {}
+            inject_trace_context(trace_headers)
+            self._trace_headers = trace_headers
+            try:
+                async def runner() -> Any:
+                    if timeout is not None:
+                        with self._fail_after(timeout):
+                            return await factory()
+                    return await factory()
+
+                try:
+                    return self._portal.call(runner)
+                except TimeoutError as exc:
+                    raise RequestTimeoutError(
+                        f"gateway session call timed out after {timeout}s"
+                    ) from exc
+            finally:
+                self._trace_headers = {}
 
     def close(self) -> None:
         """Tear the session, transport and portal down in order."""
@@ -373,7 +473,7 @@ class GatewaySession:
         for closer in (
             lambda: self._session_cm.__exit__(None, None, None) if self._session_cm else None,
             lambda: self._transport_cm.__exit__(None, None, None) if self._transport_cm else None,
-            lambda: self._portal.stop() if self._portal else None,
+            lambda: self._portal_cm.__exit__(None, None, None) if self._portal_cm else None,
         ):
             try:
                 closer()
@@ -383,6 +483,7 @@ class GatewaySession:
         self._session_cm = None
         self._transport_cm = None
         self._portal = None
+        self._portal_cm = None
 
     def __exit__(self, *exc: object) -> None:
         self.close()
@@ -535,12 +636,30 @@ class GatewayService:
                 raise ConfigurationError(
                     f"gateway {identifier!r} has no url; pass url= explicitly"
                 )
+        explicit_url = url is not None
+        parsed = urlparse(endpoint)
+        if parsed.scheme == "http":
+            if not self._config.allow_insecure:
+                raise ConfigurationError(
+                    "gateway session url must use https (pass allow_insecure=True "
+                    "for local debugging)"
+                )
+        elif parsed.scheme != "https":
+            raise ConfigurationError("gateway session url must be an http(s) URL")
+
         session_headers: Dict[str, str] = {
             "Accept": "application/json, text/event-stream",
         }
         if bearer_token:
             session_headers["Authorization"] = f"Bearer {bearer_token}"
-        elif self._config.api_key:
+        elif (
+            not explicit_url
+            and self._config.api_key
+            and self._config.is_trusted_url(endpoint)
+        ):
+            # Only a gateway resolved by the control plane on the entry origin
+            # (or an explicitly trusted origin) inherits the platform key; an
+            # explicit url or a foreign host must state its own credentials.
             session_headers["Authorization"] = f"Bearer {self._config.api_key}"
         if headers:
             session_headers.update(dict(headers))

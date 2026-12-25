@@ -14,7 +14,11 @@ Modules
     Workload identities, credential providers, MCP gateways and targets.
 ``memory``
     mem0-compatible memories; ``runtime.memory.getClient()`` returns a native
-    ``mem0.MemoryClient``.
+    ``mem0.MemoryClient``, scoped helpers enforce ``user_id`` + ``agent_id``
+    and the platform-injected defaults.
+``mcp`` / ``skills`` / ``state``
+    Platform-injected MCP config and tool sessions, skill manifest with safe
+    reads and sandbox execution, and long-running checkpoints / scale-in probe.
 """
 from __future__ import annotations
 
@@ -50,6 +54,10 @@ from .models import (
 )
 from .pagination import Page
 from .runtime import AgentRuntime
+from .services.mcp import McpServer, McpTool, McpToolResult
+from .services.memory import MemoryConfig, MemoryDefaults
+from .services.skills import Skill
+from .services.state import Checkpoint, CheckpointRecord, ScaleInReady
 
 __version__ = "0.1.0"
 
@@ -59,12 +67,19 @@ __all__ = [
     "AgentRuntimeError",
     "AuthenticationError",
     "BootstrapConfig",
+    "Checkpoint",
+    "CheckpointRecord",
     "ConfigurationError",
     "ConflictError",
     "ConnectionError",
     "CredentialProvider",
     "GatewayModel",
     "InternalServerError",
+    "McpServer",
+    "McpTool",
+    "McpToolResult",
+    "MemoryConfig",
+    "MemoryDefaults",
     "NotFoundError",
     "NotSupportedError",
     "OAuth2TokenResult",
@@ -76,6 +91,8 @@ __all__ = [
     "RequestTimeoutError",
     "RuntimeConfig",
     "SandboxReleaseError",
+    "ScaleInReady",
+    "Skill",
     "TargetModel",
     "TransportError",
     "UpstreamSDKError",

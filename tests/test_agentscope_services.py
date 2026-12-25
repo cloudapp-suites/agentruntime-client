@@ -322,3 +322,37 @@ def test_repr_names_the_module(make_runtime, fake_agentscope):
     assert repr(runtime.browser) == (
         "BrowserService(module='browser', sandbox_class='BrowserSandbox', native=True)"
     )
+
+
+def test_failed_ttl_verification_rolls_back_the_allocation(make_runtime, fake_agentscope):
+    runtime = make_runtime()
+    with pytest.raises(NotSupportedError):
+        runtime.browser.create(timeout=60, verify_timeout=True)
+    assert last_manager().release_calls == ["sbx-as-1"]
+
+
+def test_handle_releases_through_the_allocating_manager_after_reroute(
+    make_runtime, fake_agentscope
+):
+    platform = Platform()
+    runtime = make_runtime(platform)
+    first = runtime.browser.create()
+    manager_a = last_manager()
+
+    platform.bootstrap_payload = {
+        **BOOTSTRAP_PAYLOAD,
+        "browser": {
+            **BOOTSTRAP_PAYLOAD["browser"],
+            "manager_url": "https://agentruntime.test/_agentscope-b",
+        },
+    }
+    runtime.refresh_config()
+    second = runtime.browser.create()
+    manager_b = last_manager()
+    assert manager_b is not manager_a
+
+    first.close()
+    assert manager_a.release_calls == ["sbx-as-1"]
+    assert manager_b.release_calls == []
+    second.close()
+    assert manager_b.release_calls == ["sbx-as-1"]

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import types
+
+import anyio
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
@@ -130,6 +132,10 @@ def make_runtime() -> Callable[..., AgentRuntime]:
         config_kwargs.setdefault("url", BASE_URL)
         config_kwargs.setdefault("api_key", API_KEY)
         config_kwargs.setdefault("env", {})
+        runtime_options: Dict[str, Any] = {}
+        for option in ("mount_dir", "skill_roots", "mcp_stdio_allowlist", "memory_namespace"):
+            if option in config_kwargs:
+                runtime_options[option] = config_kwargs.pop(option)
         config = RuntimeConfig.resolve(**config_kwargs)
         transport = Transport(
             config,
@@ -137,7 +143,7 @@ def make_runtime() -> Callable[..., AgentRuntime]:
             sleeper=record_sleep,
         )
         transport.recorded_delays = delays  # type: ignore[attr-defined]
-        runtime = AgentRuntime(transport=transport, **config_kwargs)
+        runtime = AgentRuntime(transport=transport, **config_kwargs, **runtime_options)
         runtime.platform = plat  # type: ignore[attr-defined]
         runtime.delays = delays  # type: ignore[attr-defined]
         return runtime
@@ -425,15 +431,70 @@ class FakeMem0Client:
         self.api_key = api_key
         self.host = host
         self.client = client
+        self.calls: List[Dict[str, Any]] = []
+        self.errors: Dict[str, BaseException] = {}
+        self.search_result: Dict[str, Any] = {"results": []}
+        self.add_result: Dict[str, Any] = {"results": [{"id": "m2", "event": "ADD"}]}
+        self.get_result: Dict[str, Any] = {
+            "id": "m1",
+            "memory": "dark mode",
+            "user_id": "u_1",
+            "agent_id": "a1",
+        }
+        self.get_all_result: Dict[str, Any] = {"count": 0, "results": []}
+        self.delete_result: Dict[str, Any] = {"message": "deleted"}
         if client is not None:
             client.base_url = httpx.URL(host)
             client.headers["Authorization"] = f"Token {api_key}"
         if FakeMem0Client.ping_error is not None:
             raise FakeMem0Client.ping_error
 
+    def _maybe_fail(self, op: str) -> None:
+        error = self.errors.get(op)
+        if error is not None:
+            raise error
+
+    def _record(self, entry: Dict[str, Any]) -> None:
+        if self.client is not None:
+            headers = {
+                key.lower(): value for key, value in self.client.headers.items()
+            }
+            from apasara_agentruntime.upstream import mem0 as mem0_adapter
+
+            scope = mem0_adapter.current_scope_headers()
+            if scope:
+                headers.update({key.lower(): value for key, value in scope.items()})
+            entry["headers"] = headers
+        self.calls.append(entry)
+
+    def search(self, query: str, **kwargs: Any) -> Any:
+        self._record({"op": "search", "query": query, **kwargs})
+        self._maybe_fail("search")
+        return self.search_result
+
+    def add(self, messages: Any, **kwargs: Any) -> Any:
+        self._record({"op": "add", "messages": messages, **kwargs})
+        self._maybe_fail("add")
+        return self.add_result
+
+    def get(self, memory_id: str) -> Any:
+        self._record({"op": "get", "memory_id": memory_id})
+        self._maybe_fail("get")
+        return self.get_result
+
+    def get_all(self, **kwargs: Any) -> Any:
+        self._record({"op": "get_all", **kwargs})
+        self._maybe_fail("get_all")
+        return self.get_all_result
+
+    def delete(self, memory_id: str, delete_linked: bool = False) -> Any:
+        self._record({"op": "delete", "memory_id": memory_id})
+        self._maybe_fail("delete")
+        return self.delete_result
+
 
 @pytest.fixture
-def fake_mem0(monkeypatch: pytest.MonkeyPatch) -> FakeMem0Client:
+def fake_mem0(monkeypatch: pytest.MonkeyPatch) -> type:
     """Patch the lazy ``mem0`` import with an in-process fake."""
     from apasara_agentruntime.upstream import mem0 as mem0_adapter
 
@@ -443,7 +504,200 @@ def fake_mem0(monkeypatch: pytest.MonkeyPatch) -> FakeMem0Client:
     module = types.ModuleType("mem0")
     module.MemoryClient = FakeMem0Client
     monkeypatch.setattr(mem0_adapter, "load_mem0_module", lambda: module)
+    monkeypatch.setattr(mem0_adapter, "_preflight_ping", lambda client: None)
     return FakeMem0Client
+
+
+# ── fake mcp ────────────────────────────────────────────────────────
+
+
+class FakeMcpConnectError(RuntimeError):
+    """Raised by the fake transport when connect failure is simulated."""
+
+
+class FakeMcpTool:
+    def __init__(self, name: str, description: str = "", input_schema: Optional[Dict] = None) -> None:
+        self.name = name
+        self.description = description
+        self.inputSchema = dict(input_schema or {"type": "object"})
+
+
+class FakeMcpApi:
+    """Scriptable state for the fake MCP 1.x client."""
+
+    transport_calls: List[Dict[str, Any]] = []
+    session_instances: List["FakeMcpClientSession"] = []
+    list_calls: List[Any] = []
+    call_calls: List[Dict[str, Any]] = []
+    pages: Dict[Optional[str], tuple] = {None: ([], None)}
+    error_tools: set = set()
+    call_errors: Dict[str, BaseException] = {}
+    call_delays: Dict[str, float] = {}
+    list_delay: float = 0.0
+    fail_connect_times: int = 0
+    initialize_error: Optional[BaseException] = None
+    on_call: Optional[Callable[[], None]] = None
+
+    @classmethod
+    def reset(cls) -> None:
+        cls.transport_calls.clear()
+        cls.session_instances.clear()
+        cls.list_calls.clear()
+        cls.call_calls.clear()
+        cls.pages = {None: ([], None)}
+        cls.error_tools = set()
+        cls.call_errors = {}
+        cls.call_delays = {}
+        cls.list_delay = 0.0
+        cls.fail_connect_times = 0
+        cls.initialize_error = None
+        cls.on_call = None
+
+
+class FakeMcpClientSession:
+    def __init__(self, read_stream: Any, write_stream: Any) -> None:
+        self.streams = (read_stream, write_stream)
+        self.initialized = False
+        FakeMcpApi.session_instances.append(self)
+
+    async def __aenter__(self) -> "FakeMcpClientSession":
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+    async def initialize(self) -> None:
+        if FakeMcpApi.initialize_error is not None:
+            raise FakeMcpApi.initialize_error
+        self.initialized = True
+
+    async def list_tools(self, cursor: Optional[str] = None) -> Any:
+        if FakeMcpApi.list_delay:
+            await anyio.sleep(FakeMcpApi.list_delay)
+        FakeMcpApi.list_calls.append(cursor)
+        page = FakeMcpApi.pages.get(cursor)
+        if page is None:
+            return types.SimpleNamespace(tools=[], nextCursor=None)
+        tools, next_cursor = page
+        return types.SimpleNamespace(tools=list(tools), nextCursor=next_cursor)
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: Optional[Dict[str, Any]] = None,
+        read_timeout_seconds: Any = None,
+    ) -> Any:
+        FakeMcpApi.call_calls.append(
+            {
+                "name": name,
+                "arguments": arguments,
+                "read_timeout_seconds": read_timeout_seconds,
+                "session": self,
+            }
+        )
+        if FakeMcpApi.on_call is not None:
+            FakeMcpApi.on_call()
+        delay = FakeMcpApi.call_delays.get(name)
+        if delay:
+            await anyio.sleep(delay)
+        error = FakeMcpApi.call_errors.get(name)
+        if error is not None:
+            raise error
+        return types.SimpleNamespace(
+            content=[{"type": "text", "text": f"{name}:ok"}],
+            isError=name in FakeMcpApi.error_tools,
+            structuredContent=None,
+        )
+
+
+class _FakeTransportCM:
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.entered = False
+        self.exited = False
+
+    async def __aenter__(self) -> Any:
+        if FakeMcpApi.fail_connect_times > 0:
+            FakeMcpApi.fail_connect_times -= 1
+            raise FakeMcpConnectError("connect failed")
+        self.entered = True
+        if self.kind == "streamable_http":
+            return ("read", "write", lambda: "sid-1")
+        return ("read", "write")
+
+    async def __aexit__(self, *exc: object) -> bool:
+        self.exited = True
+        return False
+
+
+def _fake_streamablehttp(url, headers=None, timeout=None, sse_read_timeout=None, auth=None, **kwargs):
+    FakeMcpApi.transport_calls.append(
+        {
+            "kind": "streamable_http",
+            "url": url,
+            "headers": dict(headers or {}),
+            "timeout": timeout,
+            "sse_read_timeout": sse_read_timeout,
+            "auth": auth,
+            "httpx_client_factory": kwargs.get("httpx_client_factory"),
+        }
+    )
+    return _FakeTransportCM("streamable_http")
+
+
+def _fake_sse(url, headers=None, timeout=None, sse_read_timeout=None, auth=None, **kwargs):
+    FakeMcpApi.transport_calls.append(
+        {
+            "kind": "sse",
+            "url": url,
+            "headers": dict(headers or {}),
+            "timeout": timeout,
+            "sse_read_timeout": sse_read_timeout,
+            "auth": auth,
+            "httpx_client_factory": kwargs.get("httpx_client_factory"),
+        }
+    )
+    return _FakeTransportCM("sse")
+
+
+class FakeStdioServerParameters:
+    def __init__(self, command: str, args=None, env=None) -> None:
+        self.command = command
+        self.args = list(args or [])
+        self.env = env
+
+
+def _fake_stdio(params):
+    FakeMcpApi.transport_calls.append(
+        {
+            "kind": "stdio",
+            "command": params.command,
+            "args": params.args,
+            "env": params.env,
+        }
+    )
+    return _FakeTransportCM("stdio")
+
+
+@pytest.fixture
+def fake_mcp(monkeypatch: pytest.MonkeyPatch) -> type:
+    """Patch the lazy ``mcp`` import with in-process fakes (real anyio portal)."""
+    from anyio.from_thread import start_blocking_portal
+
+    from apasara_agentruntime.upstream import mcp as mcp_adapter
+
+    FakeMcpApi.reset()
+    api = types.SimpleNamespace(
+        start_blocking_portal=start_blocking_portal,
+        fail_after=anyio.fail_after,
+        ClientSession=FakeMcpClientSession,
+        streamablehttp_client=_fake_streamablehttp,
+        sse_client=_fake_sse,
+        stdio_client=_fake_stdio,
+        StdioServerParameters=FakeStdioServerParameters,
+    )
+    monkeypatch.setattr(mcp_adapter, "load_mcp", lambda: api)
+    return FakeMcpApi
 
 
 def future(minutes: int = 30) -> str:

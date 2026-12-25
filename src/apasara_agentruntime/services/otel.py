@@ -2,14 +2,27 @@
 """Observability service: wrap OpenTelemetry around platform OTLP endpoints."""
 from __future__ import annotations
 
+import os
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from ..bootstrap import BootstrapLoader
 from ..config import RuntimeConfig
 from ..errors import ConfigurationError, NotSupportedError
-from ..models import OtelClusterModel
+from ..models import OtelClusterModel, OtelSamplerModel
 from ..transport import Transport
 
 OTEL_INSTALL_HINT = (
@@ -19,6 +32,17 @@ OTEL_INSTALL_HINT = (
 
 DEFAULT_OTEL_PATH = "/v1/otel"
 SUPPORTED_SIGNALS = ("traces",)
+
+#: Span names Harness code may use for fine-grained manual spans.
+HARNESS_SPANS = (
+    "harness.run",
+    "harness.plan",
+    "harness.step",
+    "harness.llm.call",
+    "harness.tool.call",
+    "harness.skill.read",
+    "harness.checkpoint",
+)
 
 _global_lock = threading.Lock()
 _global_provider_installed = False
@@ -35,6 +59,66 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _parse_env_headers(raw: Optional[str]) -> Dict[str, str]:
+    headers: Dict[str, str] = {}
+    if not raw:
+        return headers
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if not pair or "=" not in pair:
+            continue
+        key, _, value = pair.partition("=")
+        key = key.strip()
+        if key:
+            headers[key] = value.strip()
+    return headers
+
+
+def _traces_endpoint(endpoint: str, protocol: str) -> str:
+    base = endpoint.rstrip("/")
+    if protocol == "grpc" or base.endswith("/v1/traces"):
+        return base
+    return base + "/v1/traces"
+
+
+def _sampler_from_env(env: Mapping[str, str]) -> Optional[Dict[str, Any]]:
+    name = env.get("OTEL_TRACES_SAMPLER")
+    if not name:
+        return None
+    raw_arg = env.get("OTEL_TRACES_SAMPLER_ARG")
+    arg: Optional[float] = None
+    if raw_arg not in (None, ""):
+        try:
+            arg = float(raw_arg)
+        except ValueError as exc:
+            raise ConfigurationError(
+                f"OTEL_TRACES_SAMPLER_ARG must be a number, got {raw_arg!r}"
+            ) from exc
+    return {"name": name.strip(), "arg": arg}
+
+
+def _build_sampler(sdk_sampling: Any, sampler: OtelSamplerModel) -> Any:
+    name = sampler.name.strip().lower()
+    if name == "always_on":
+        return sdk_sampling.ALWAYS_ON
+    if name == "always_off":
+        return sdk_sampling.ALWAYS_OFF
+    if name in ("traceidratio", "parentbased_traceidratio"):
+        arg = 1.0 if sampler.arg is None else float(sampler.arg)
+        if not 0.0 <= arg <= 1.0:
+            raise ConfigurationError("sampler.arg must be between 0 and 1")
+        ratio = sdk_sampling.TraceIdRatioBased(arg)
+        return ratio if name == "traceidratio" else sdk_sampling.ParentBased(ratio)
+    if name in ("parentbased_always_on", "parentbased_always_off"):
+        inner = (
+            sdk_sampling.ALWAYS_ON
+            if name == "parentbased_always_on"
+            else sdk_sampling.ALWAYS_OFF
+        )
+        return sdk_sampling.ParentBased(inner)
+    raise ConfigurationError(f"unsupported otel sampler name {sampler.name!r}")
+
+
 class OtelService:
     """Fetch OTLP configuration for an observability cluster."""
 
@@ -43,10 +127,45 @@ class OtelService:
         config: RuntimeConfig,
         transport: Transport,
         bootstrap: BootstrapLoader,
+        *,
+        environment: Optional[Mapping[str, str]] = None,
     ) -> None:
         self._config = config
         self._transport = transport
         self._bootstrap = bootstrap
+        self._environment: Mapping[str, str] = (
+            os.environ if environment is None else environment
+        )
+
+    def from_env(
+        self,
+        service_name: Optional[str] = None,
+        *,
+        environment: Optional[Mapping[str, str]] = None,
+    ) -> "OtelCluster":
+        """Build a cluster handle from platform-injected ``OTEL_*`` variables.
+
+        Used by harness workloads that receive tracing configuration as
+        environment variables instead of querying the OTel control plane.
+        """
+        env = self._environment if environment is None else environment
+        endpoint = env.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+        if not endpoint:
+            raise ConfigurationError("OTEL_EXPORTER_OTLP_ENDPOINT is not set")
+        protocol = (env.get("OTEL_EXPORTER_OTLP_PROTOCOL") or "http/protobuf").strip()
+        name = service_name or env.get("OTEL_SERVICE_NAME")
+        payload: Dict[str, Any] = {
+            "cluster_id": name or "env",
+            "protocol": protocol,
+            "endpoint": _traces_endpoint(endpoint, protocol),
+            "headers": _parse_env_headers(env.get("OTEL_EXPORTER_OTLP_HEADERS")),
+            "sampler": _sampler_from_env(env),
+        }
+        try:
+            model = OtelClusterModel.model_validate(payload)
+        except Exception as exc:  # pydantic.ValidationError and friends
+            raise ConfigurationError(f"invalid OTEL_* environment: {exc}") from exc
+        return OtelCluster(model, service_name=name)
 
     def _base_url(self) -> str:
         return self._bootstrap.module_base_url("otel") or (
@@ -217,6 +336,14 @@ class OtelCluster:
         return self._service_name
 
     @property
+    def sampler(self) -> Optional[Dict[str, Any]]:
+        """The platform-configured sampler, or ``None``."""
+        sampler = self._model.sampler
+        if sampler is None:
+            return None
+        return {"name": sampler.name, "arg": sampler.arg}
+
+    @property
     def expires_at(self) -> Optional[datetime]:
         return self._model.expires_at
 
@@ -257,15 +384,22 @@ class OtelCluster:
         """
         name = service_name or self._service_name or "agentruntime"
         headers = self.current_headers()
-        return {
+        result = {
             "OTEL_EXPORTER_OTLP_ENDPOINT": self.signal_endpoint("traces"),
             "OTEL_EXPORTER_OTLP_PROTOCOL": self.protocol,
             "OTEL_EXPORTER_OTLP_HEADERS": ",".join(
                 f"{key}={value}" for key, value in headers.items()
             ),
             "OTEL_SERVICE_NAME": name,
+            "OTEL_RESOURCE_ATTRIBUTES": f"service.name={name}",
             "OTEL_TRACES_EXPORTER": "otlp",
         }
+        sampler = self._model.sampler
+        if sampler is not None:
+            result["OTEL_TRACES_SAMPLER"] = sampler.name
+            if sampler.arg is not None:
+                result["OTEL_TRACES_SAMPLER_ARG"] = str(sampler.arg)
+        return result
 
     def exporter(self, signal: str = "traces") -> RefreshingSpanExporter:
         """Return a span exporter bound to this cluster."""
@@ -299,15 +433,20 @@ class OtelCluster:
         }
         attributes.update(dict(resource_attributes or {}))
         resource = sdk_resource.Resource.create(attributes)
-        if sample_rate is None:
-            provider = sdk_trace.TracerProvider(resource=resource)
-        else:
+        if sample_rate is not None:
             if not 0.0 <= sample_rate <= 1.0:
                 raise ConfigurationError("sample_rate must be between 0 and 1")
             provider = sdk_trace.TracerProvider(
                 resource=resource,
                 sampler=sdk_sampling.TraceIdRatioBased(sample_rate),
             )
+        elif self._model.sampler is not None:
+            provider = sdk_trace.TracerProvider(
+                resource=resource,
+                sampler=_build_sampler(sdk_sampling, self._model.sampler),
+            )
+        else:
+            provider = sdk_trace.TracerProvider(resource=resource)
         provider.add_span_processor(
             sdk_trace_export.BatchSpanProcessor(
                 self.exporter("traces"),
@@ -337,6 +476,42 @@ class OtelCluster:
             instrumentors=instrumentors,
             sample_rate=sample_rate,
         )
+
+    # ── manual spans ────────────────────────────────────────────────
+
+    @contextmanager
+    def span(self, name: str, /, **attributes: Any) -> Iterator[Any]:
+        """Start a span on the current OTel context for a fine-grained step.
+
+        Use for business steps that automatic instrumentation cannot see
+        (``harness.run``, ``harness.step``, ``harness.tool.call``, ...).
+        Only identifiers, durations, status and usage belong in attributes;
+        never payloads, tokens or secrets.
+        """
+        trace_api = _require_otel("opentelemetry.trace")
+        tracer = trace_api.get_tracer("apasara_agentruntime")
+        # Never record raw exception messages/stacks: trace payloads must stay
+        # free of conversation content, tokens and credentials.
+        with tracer.start_as_current_span(
+            name, record_exception=False, set_status_on_exception=False
+        ) as current:
+            for key, value in attributes.items():
+                if value is not None:
+                    current.set_attribute(key, value)
+            try:
+                yield current
+            except Exception as exc:
+                current.set_attribute("status", "error")
+                current.set_attribute("error.code", type(exc).__name__)
+                try:
+                    current.set_status(
+                        trace_api.Status(trace_api.StatusCode.ERROR)
+                    )
+                except Exception:  # pragma: no cover - best effort
+                    pass
+                raise
+            else:
+                current.set_attribute("status", "ok")
 
     # ── context propagation ─────────────────────────────────────────
 
@@ -413,12 +588,8 @@ class OtelInstallation:
             sample_rate=self._sample_rate,
         )
         with _global_lock:
-            if _global_provider_installed:
-                try:
-                    self._provider.shutdown()
-                except Exception:  # pragma: no cover - best effort
-                    pass
-                self._provider = None
+            if _global_provider_installed or self._has_global_provider(trace_api):
+                self._shutdown_owned_provider()
                 raise ConfigurationError(
                     "a global TracerProvider was already installed in this process; "
                     "OpenTelemetry does not allow replacing it. Reuse the existing "
@@ -426,12 +597,53 @@ class OtelInstallation:
                     "provider."
                 )
             trace_api.set_tracer_provider(self._provider)
+            if trace_api.get_tracer_provider() is not self._provider:
+                self._shutdown_owned_provider()
+                raise ConfigurationError(
+                    "global TracerProvider registration did not take effect; "
+                    "another probe or setup replaced it. Reuse the existing "
+                    "provider or call OtelCluster.tracer_provider() for a scoped "
+                    "provider."
+                )
             _global_provider_installed = True
             self._registered_global = True
 
-        for instrumentor in self._instrumentors:
-            instrumentor.instrument()
+        instrumented: List[Any] = []
+        try:
+            for instrumentor in self._instrumentors:
+                instrumentor.instrument()
+                instrumented.append(instrumentor)
+        except Exception:
+            for instrumentor in reversed(instrumented):
+                uninstrument = getattr(instrumentor, "uninstrument", None)
+                if uninstrument is not None:
+                    try:
+                        uninstrument()
+                    except Exception:  # pragma: no cover - best effort
+                        pass
+            self._shutdown_owned_provider()
+            raise
         return self
+
+    @staticmethod
+    def _has_global_provider(trace_api: Any) -> bool:
+        """Whether a real provider is already registered (probes register one)."""
+        proxy_cls = getattr(trace_api, "ProxyTracerProvider", None)
+        if proxy_cls is None:
+            return False
+        try:
+            existing = trace_api.get_tracer_provider()
+        except Exception:  # pragma: no cover - defensive
+            return False
+        return existing is not None and not isinstance(existing, proxy_cls)
+
+    def _shutdown_owned_provider(self) -> None:
+        if self._provider is not None:
+            try:
+                self._provider.shutdown()
+            except Exception:  # pragma: no cover - best effort
+                pass
+        self._provider = None
 
     def __exit__(self, *exc: object) -> None:
         self.close()
@@ -473,6 +685,7 @@ def reset_global_provider_state() -> None:
 
 __all__ = [
     "DEFAULT_OTEL_PATH",
+    "HARNESS_SPANS",
     "OTEL_INSTALL_HINT",
     "SUPPORTED_SIGNALS",
     "OtelCluster",

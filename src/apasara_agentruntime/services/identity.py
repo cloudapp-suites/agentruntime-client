@@ -7,19 +7,58 @@ SigV4, no boto3 wire compatibility.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Iterator, Optional, Sequence
+import os
+from pathlib import Path
+from typing import Any, Dict, Iterator, Mapping, Optional, Sequence
 
 from ..bootstrap import BootstrapLoader
 from ..config import RuntimeConfig
-from ..errors import ValidationError
+from ..errors import AuthenticationError, ValidationError
 from ..models import CredentialProvider, OAuth2TokenResult, WorkloadAccessToken, WorkloadIdentity
 from ..pagination import Page, iter_pages, page_from_payload, split_list_params
 from ..transport import Transport
 
 DEFAULT_IDENTITY_PATH = "/v1/identity"
 
+#: Identity token injected for harness workloads.
+IDENTITY_TOKEN_ENV = "AGENT_IDENTITY_TOKEN"
+IDENTITY_TOKEN_PATH_ENV = "AGENT_IDENTITY_TOKEN_PATH"
+DEFAULT_IDENTITY_TOKEN_PATH = "/var/run/agentruntime/credentials/identity/token"
+
 #: Flows accepted by :meth:`IdentityService.get_resource_oauth2_token`.
 OAUTH2_FLOWS = ("user_federation", "m2m", "on_behalf_of_token_exchange")
+
+
+def identity_token(environment: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Read the workload identity token, re-reading the source on every call.
+
+    Priority: ``AGENT_IDENTITY_TOKEN`` (direct value) > the file at
+    ``AGENT_IDENTITY_TOKEN_PATH`` (default mount path). Returns ``None`` when
+    unavailable, never caching so kubelet secret rotation takes effect.
+    """
+    env: Mapping[str, str] = os.environ if environment is None else environment
+    direct = env.get(IDENTITY_TOKEN_ENV)
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    path = env.get(IDENTITY_TOKEN_PATH_ENV) or DEFAULT_IDENTITY_TOKEN_PATH
+    if not isinstance(path, (str, os.PathLike)):
+        return None
+    try:
+        token = Path(path).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    return token or None
+
+
+def require_identity_token(environment: Optional[Mapping[str, str]] = None) -> str:
+    """Return the identity token or raise :class:`AuthenticationError`."""
+    token = identity_token(environment)
+    if not token:
+        raise AuthenticationError(
+            "identity token is unavailable; set AGENT_IDENTITY_TOKEN or "
+            "AGENT_IDENTITY_TOKEN_PATH"
+        )
+    return token
 
 
 def _require_name(value: Any, field: str) -> str:
@@ -46,10 +85,23 @@ class IdentityService:
         config: RuntimeConfig,
         transport: Transport,
         bootstrap: BootstrapLoader,
+        *,
+        environment: Optional[Mapping[str, str]] = None,
     ) -> None:
         self._config = config
         self._transport = transport
         self._bootstrap = bootstrap
+        self._environment: Mapping[str, str] = (
+            os.environ if environment is None else environment
+        )
+
+    def identity_token(self) -> Optional[str]:
+        """The workload identity token from the platform-injected source."""
+        return identity_token(self._environment)
+
+    def require_identity_token(self) -> str:
+        """The workload identity token, or :class:`AuthenticationError`."""
+        return require_identity_token(self._environment)
 
     def _base_url(self) -> str:
         return self._bootstrap.module_base_url("identity") or (
@@ -442,4 +494,13 @@ class IdentityService:
         return f"IdentityService(base_url={self._base_url()!r})"
 
 
-__all__ = ["DEFAULT_IDENTITY_PATH", "OAUTH2_FLOWS", "IdentityService"]
+__all__ = [
+    "DEFAULT_IDENTITY_PATH",
+    "DEFAULT_IDENTITY_TOKEN_PATH",
+    "IDENTITY_TOKEN_ENV",
+    "IDENTITY_TOKEN_PATH_ENV",
+    "OAUTH2_FLOWS",
+    "IdentityService",
+    "identity_token",
+    "require_identity_token",
+]

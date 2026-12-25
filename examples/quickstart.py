@@ -5,7 +5,7 @@
 
     export AGENTRUNTIME_URL=https://agentruntime.com
     export AGENTRUNTIME_API_KEY=sk-xxxxxx
-    python examples/quickstart.py [sandbox|browser|code|otel|identity|gateway|memory ...]
+    python examples/quickstart.py [sandbox|browser|code|otel|identity|gateway|memory|mcp|skills|state ...]
 
 不带参数时依次演示全部模块；每个模块独立 try/except，平台未开通某能力时不会中断整体演示。
 凭证只从环境变量读取，不写入代码与日志。
@@ -80,14 +80,45 @@ def demo_gateway(runtime: AgentRuntime) -> None:
 
 
 def demo_memory(runtime: AgentRuntime) -> None:
-    memory = runtime.memory.getClient()
+    memory = runtime.memory
     user_id = os.environ.get("AGENTRUNTIME_MEMORY_USER", "u_1001")
+    agent_id = os.environ.get("AGENTRUNTIME_MEMORY_AGENT", "quickstart-agent")
     try:
-        memory.add([{"role": "user", "content": "我偏好深色模式"}], user_id=user_id)
-        print("search:", memory.search("界面偏好", filters={"user_id": user_id}))
-        print("all:", memory.get_all(filters={"user_id": user_id}))
-    except Exception as exc:  # mem0 原生异常（ValueError / httpx）按原样透出
+        memory.add("我偏好深色模式", user_id=user_id, agent_id=agent_id)
+        print("search:", memory.search("界面偏好", user_id=user_id, agent_id=agent_id))
+        print("all:", memory.list(user_id=user_id, agent_id=agent_id))
+        print("native client:", type(memory.getClient()).__name__)
+    except Exception as exc:  # 作用域封装已按 failOpen 降级，这里兜住配置类错误
         print(f"{type(exc).__name__}: {exc}")
+
+
+def demo_mcp(runtime: AgentRuntime) -> None:
+    servers = runtime.mcp.servers()
+    print("servers:", sorted(servers))
+    for tool in runtime.mcp.tools():
+        print("tool:", tool.alias, tool.description)
+    if not servers:
+        return
+    name = sorted(servers)[0]
+    with runtime.mcp.session(name) as session:
+        print("tools:", [tool.alias for tool in session.list_tools()])
+
+
+def demo_skills(runtime: AgentRuntime) -> None:
+    catalog = runtime.skills.catalog()
+    print("catalog:", [(skill.name, skill.version) for skill in catalog])
+    if catalog:
+        print(runtime.skills.read(catalog[0].name)[:200])
+
+
+def demo_state(runtime: AgentRuntime) -> None:
+    checkpoint = runtime.state.checkpoint(
+        user_id="u_1001", session_id="s-quickstart", run_id="run-quickstart"
+    )
+    record = checkpoint.commit(seq=1, state={"step": 1})
+    print("checkpoint:", checkpoint.path, "seq:", record.checkpoint_seq)
+    probe = runtime.state.scale_in_ready(active_runs=lambda: 0)
+    print("scale-in ready:", probe.handle())
 
 
 DEMOS = {
@@ -98,6 +129,9 @@ DEMOS = {
     "identity": demo_identity,
     "gateway": demo_gateway,
     "memory": demo_memory,
+    "mcp": demo_mcp,
+    "skills": demo_skills,
+    "state": demo_state,
 }
 
 

@@ -97,11 +97,18 @@ class NotSupportedError(AgentRuntimeError):
 
 
 class UpstreamSDKError(AgentRuntimeError):
-    """An upstream SDK (E2B / AgentScope) failed or returned an error payload."""
+    """An upstream SDK (E2B / AgentScope / MCP) failed or returned an error payload."""
 
-    def __init__(self, message: str, *, cause: Optional[BaseException] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        cause: Optional[BaseException] = None,
+        call_id: Optional[str] = None,
+    ) -> None:
         super().__init__(message)
         self.cause = cause
+        self.call_id = call_id
 
 
 class SandboxReleaseError(UpstreamSDKError):
@@ -148,9 +155,21 @@ def api_error_from_response(
     )
 
 
-def wrap_upstream(exc: BaseException, *, context: str) -> UpstreamSDKError:
-    """Wrap an exception raised inside an upstream SDK."""
-    return UpstreamSDKError(f"{context}: {exc.__class__.__name__}: {exc}", cause=exc)
+def wrap_upstream(
+    exc: BaseException, *, context: str, call_id: Optional[str] = None
+) -> UpstreamSDKError:
+    """Wrap an exception raised inside an upstream SDK.
+
+    Only the exception type is included in the message: upstream error bodies
+    can echo request payloads or credentials, so the original exception stays
+    attached as ``cause`` for local debugging instead of being formatted.
+    """
+    suffix = f" [call_id={call_id}]" if call_id else ""
+    return UpstreamSDKError(
+        f"{context}: {exc.__class__.__name__}{suffix}",
+        cause=exc,
+        call_id=call_id,
+    )
 
 
 _STATUS_MAP.update(

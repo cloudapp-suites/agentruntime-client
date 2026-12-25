@@ -2,15 +2,18 @@
 """Shared implementation for the AgentScope-backed sandbox services."""
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..bootstrap import AgentScopeEndpointConfig, BootstrapLoader
 from ..config import RuntimeConfig
 from ..errors import ConfigurationError, NotSupportedError
 from ..transport import Transport
 from ..upstream import agentscope as as_adapter
+
+logger = logging.getLogger("apasara_agentruntime.agentscope")
 
 
 class AgentScopeSandboxService:
@@ -53,19 +56,32 @@ class AgentScopeSandboxService:
     def _bearer_token(self, endpoint: AgentScopeEndpointConfig) -> str:
         return endpoint.bearer_token or self._config.api_key
 
-    def _manager_client(self) -> Any:
-        """Return a cached remote-mode ``SandboxManager``."""
+    def _resolve_manager(self) -> Tuple[AgentScopeEndpointConfig, Any]:
+        """Return one consistent ``(endpoint, manager)`` pair."""
         endpoint = self._endpoint()
         token = self._bearer_token(endpoint)
         key = (endpoint.manager_url, token)
         with self._lock:
             if self._manager is not None and self._manager_key == key:
-                return self._manager
+                return endpoint, self._manager
             manager_class = as_adapter.load_manager_class()
             manager = manager_class(base_url=endpoint.manager_url, bearer_token=token)
             self._manager = manager
             self._manager_key = key
-            return manager
+            return endpoint, manager
+
+    def _manager_client(self) -> Any:
+        """Return a cached remote-mode ``SandboxManager``."""
+        return self._resolve_manager()[1]
+
+    def _bound_release(self, manager: Any) -> Callable[[str], bool]:
+        """Release through the manager that allocated the sandbox."""
+
+        def release(sandbox_id: str) -> bool:
+            value = manager.release(sandbox_id)
+            return as_adapter.validate_release(value, sandbox_id)
+
+        return release
 
     def _sandbox_class(self) -> type:
         """Return the managed subclass of the native sandbox class."""
@@ -118,8 +134,7 @@ class AgentScopeSandboxService:
         if timeout is not None and timeout <= 0:
             raise ConfigurationError("timeout must be greater than 0")
 
-        endpoint = self._endpoint()
-        manager = self._manager_client()
+        endpoint, manager = self._resolve_manager()
         sandbox_type = self.resolve_sandbox_type(template)
         effective_timeout = timeout if timeout is not None else self.default_timeout
 
@@ -139,27 +154,43 @@ class AgentScopeSandboxService:
             base_url=endpoint.manager_url,
             bearer_token=self._bearer_token(endpoint),
             sandbox_type=sandbox_type,
-            _agentruntime_release=self._strict_release,
+            _agentruntime_release=self._bound_release(manager),
         )
-        # ``start`` only initialises the handle when an id is already bound; it
-        # never creates a second sandbox.
-        sandbox.start()
-
-        if verify_timeout and effective_timeout is not None:
-            self._confirm_timeout(identity, effective_timeout)
+        try:
+            # ``start`` only initialises the handle when an id is already bound;
+            # it never creates a second sandbox.
+            sandbox.start()
+            if verify_timeout and effective_timeout is not None:
+                self._confirm_timeout(
+                    identity, effective_timeout, manager=manager
+                )
+        except Exception as exc:
+            try:
+                manager.release(identity)
+            except Exception as rollback_exc:
+                logger.warning(
+                    "failed to roll back sandbox %r after %s",
+                    identity,
+                    type(exc).__name__,
+                )
+                try:
+                    exc.rollback_error = rollback_exc  # type: ignore[attr-defined]
+                except Exception:  # pragma: no cover - defensive
+                    pass
+            raise
         return sandbox
 
     def connect(self, sandbox_id: str) -> Any:
         """Attach to an existing sandbox without creating a new one."""
         if not sandbox_id or not isinstance(sandbox_id, str):
             raise ConfigurationError("sandbox_id is required")
-        endpoint = self._endpoint()
+        endpoint, manager = self._resolve_manager()
         sandbox = self._sandbox_class()(
             sandbox_id=sandbox_id.strip(),
             base_url=endpoint.manager_url,
             bearer_token=self._bearer_token(endpoint),
             sandbox_type=self.resolve_sandbox_type(None),
-            _agentruntime_release=self._strict_release,
+            _agentruntime_release=self._bound_release(manager),
         )
         sandbox.start()
         return sandbox
@@ -211,8 +242,17 @@ class AgentScopeSandboxService:
         value = self._manager_client().release(sandbox_id)
         return as_adapter.validate_release(value, sandbox_id)
 
-    def _confirm_timeout(self, sandbox_id: str, requested: int) -> None:
-        info = self.get_info(sandbox_id)
+    def _confirm_timeout(
+        self, sandbox_id: str, requested: int, *, manager: Any = None
+    ) -> None:
+        active_manager = manager or self._manager_client()
+        info = active_manager.get_info(sandbox_id)
+        as_adapter.unwrap_result(info, "get_info")
+        if not isinstance(info, dict):
+            raise NotSupportedError(
+                f"the platform returned {type(info).__name__} from get_info, "
+                "expected an object"
+            )
         candidates = [info.get("timeout")]
         meta = info.get("meta")
         if isinstance(meta, dict):

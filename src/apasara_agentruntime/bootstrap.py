@@ -73,6 +73,8 @@ class Mem0EndpointConfig(_Model):
     mode: str = MEMORY_MODE_MEM0
     host: Optional[str] = None
     api_key: Optional[str] = None
+    namespace: Optional[str] = None
+    defaults: Dict[str, Any] = Field(default_factory=dict)
 
 
 class BootstrapConfig(_Model):

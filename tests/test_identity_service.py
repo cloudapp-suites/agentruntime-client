@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from apasara_agentruntime import NotFoundError, ValidationError
+from apasara_agentruntime import AuthenticationError, NotFoundError, ValidationError
 from apasara_agentruntime.models import WorkloadAccessToken
 from conftest import Platform, json_response
 
@@ -390,3 +390,64 @@ def test_complete_resource_token_auth(make_runtime):
         "code": "auth-code",
         "workload_access_token": "wat_1",
     }
+
+
+# ── workload identity token ─────────────────────────────────────────
+
+
+def test_identity_token_reads_the_injected_env_value(make_runtime):
+    runtime = make_runtime(env={"AGENT_IDENTITY_TOKEN": " jwt-1 "})
+    assert runtime.identity.identity_token() == "jwt-1"
+    assert runtime.identity.require_identity_token() == "jwt-1"
+
+
+def test_identity_token_reads_the_mounted_file_and_env_wins(make_runtime, tmp_path):
+    token_file = tmp_path / "token"
+    token_file.write_text("file-jwt\n", encoding="utf-8")
+
+    runtime = make_runtime(env={"AGENT_IDENTITY_TOKEN_PATH": str(token_file)})
+    assert runtime.identity.identity_token() == "file-jwt"
+
+    both = make_runtime(
+        env={
+            "AGENT_IDENTITY_TOKEN": "env-jwt",
+            "AGENT_IDENTITY_TOKEN_PATH": str(token_file),
+        }
+    )
+    assert both.identity.identity_token() == "env-jwt"
+
+
+def test_identity_token_rotation_is_visible_on_the_next_read(make_runtime, tmp_path):
+    token_file = tmp_path / "token"
+    token_file.write_text("jwt-1", encoding="utf-8")
+    runtime = make_runtime(env={"AGENT_IDENTITY_TOKEN_PATH": str(token_file)})
+    assert runtime.identity.identity_token() == "jwt-1"
+    token_file.write_text("jwt-2\n", encoding="utf-8")
+    assert runtime.identity.identity_token() == "jwt-2"
+
+    env = {"AGENT_IDENTITY_TOKEN": "jwt-env"}
+    runtime = make_runtime(env=env)
+    assert runtime.identity.identity_token() == "jwt-env"
+    env["AGENT_IDENTITY_TOKEN"] = "jwt-env-2"
+    assert runtime.identity.identity_token() == "jwt-env-2"
+
+
+def test_missing_identity_token_returns_none_and_require_raises(make_runtime, tmp_path):
+    runtime = make_runtime(
+        env={
+            "AGENT_IDENTITY_TOKEN": "  ",
+            "AGENT_IDENTITY_TOKEN_PATH": str(tmp_path / "absent-token"),
+        }
+    )
+    assert runtime.identity.identity_token() is None
+    with pytest.raises(AuthenticationError, match="identity token is unavailable"):
+        runtime.identity.require_identity_token()
+
+
+def test_undecodable_identity_token_file_is_treated_as_unavailable(make_runtime, tmp_path):
+    token_file = tmp_path / "token"
+    token_file.write_bytes(b"\xff\xfe\x00")
+    runtime = make_runtime(env={"AGENT_IDENTITY_TOKEN_PATH": str(token_file)})
+    assert runtime.identity.identity_token() is None
+    with pytest.raises(AuthenticationError):
+        runtime.identity.require_identity_token()

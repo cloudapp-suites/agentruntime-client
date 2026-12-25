@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from .errors import ConfigurationError
@@ -14,12 +14,44 @@ ENV_API_KEY = "AGENTRUNTIME_API_KEY"
 ENV_WORKSPACE_ID = "AGENTRUNTIME_WORKSPACE_ID"
 ENV_TIMEOUT = "AGENTRUNTIME_TIMEOUT"
 ENV_MAX_RETRIES = "AGENTRUNTIME_MAX_RETRIES"
+ENV_TRUSTED_ORIGINS = "AGENTRUNTIME_TRUSTED_ORIGINS"
 
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_USER_AGENT = "apasara-agentruntime-python/0.1.0"
 
 _REDACTED = "***"
+
+
+def url_origin(url: str) -> Optional[str]:
+    """Return ``scheme://host:port`` for an http(s) URL, or ``None``."""
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return f"{parsed.scheme}://{parsed.hostname.lower()}:{port}"
+
+
+def _normalize_origin(raw: Any) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigurationError("trusted origin must be a non-empty URL string")
+    candidate = raw.strip().rstrip("/")
+    origin = url_origin(candidate)
+    if origin is None:
+        raise ConfigurationError(
+            f"trusted origin {raw!r} must be an http(s) origin"
+        )
+    parsed = urlparse(candidate)
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ConfigurationError(
+            f"trusted origin {raw!r} must not include a path, query or fragment"
+        )
+    return origin
 
 
 def _positive_float(name: str, raw: str) -> float:
@@ -69,6 +101,7 @@ class RuntimeConfig:
     allow_insecure: bool = False
     proxy: Optional[str] = None
     verify: Any = True
+    trusted_origins: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.url or not isinstance(self.url, str):
@@ -91,11 +124,33 @@ class RuntimeConfig:
             raise ConfigurationError("timeout must be greater than 0")
         if self.max_retries < 0:
             raise ConfigurationError("max_retries must not be negative")
+        if self.trusted_origins:
+            object.__setattr__(
+                self,
+                "trusted_origins",
+                tuple(_normalize_origin(item) for item in self.trusted_origins),
+            )
 
     @property
     def base_url(self) -> str:
         """The entry point without a trailing slash."""
         return self.url.rstrip("/")
+
+    @property
+    def origin(self) -> Optional[str]:
+        """Normalized origin of the configured entry point."""
+        return url_origin(self.url)
+
+    def is_trusted_url(self, url: str) -> bool:
+        """Whether platform credentials may be attached to ``url``.
+
+        Only the entry point's own origin or origins explicitly listed in
+        ``trusted_origins`` (``AGENTRUNTIME_TRUSTED_ORIGINS``) are trusted.
+        """
+        origin = url_origin(url)
+        if origin is None:
+            return False
+        return origin == self.origin or origin in self.trusted_origins
 
     def headers(self) -> Dict[str, str]:
         """Headers applied to every platform native request."""
@@ -118,6 +173,7 @@ class RuntimeConfig:
             "timeout": self.timeout,
             "max_retries": self.max_retries,
             "allow_insecure": self.allow_insecure,
+            "trusted_origins": self.trusted_origins,
         }
 
     @classmethod
@@ -134,6 +190,7 @@ class RuntimeConfig:
         allow_insecure: bool = False,
         proxy: Optional[str] = None,
         verify: Any = True,
+        trusted_origins: Optional[Sequence[str]] = None,
         env: Optional[Mapping[str, str]] = None,
     ) -> "RuntimeConfig":
         """Merge explicit arguments over environment variables and defaults."""
@@ -155,6 +212,14 @@ class RuntimeConfig:
                 _non_negative_int(ENV_MAX_RETRIES, raw) if raw else DEFAULT_MAX_RETRIES
             )
 
+        if trusted_origins is None:
+            raw_origins = environment.get(ENV_TRUSTED_ORIGINS, "")
+            resolved_origins: Tuple[str, ...] = tuple(
+                part.strip() for part in str(raw_origins).split(",") if part.strip()
+            )
+        else:
+            resolved_origins = tuple(str(item) for item in trusted_origins)
+
         return cls(
             url=resolved_url,
             api_key=resolved_key,
@@ -166,6 +231,7 @@ class RuntimeConfig:
             allow_insecure=allow_insecure,
             proxy=proxy,
             verify=verify,
+            trusted_origins=resolved_origins,
         )
 
     def __repr__(self) -> str:  # pragma: no cover - debugging helper
@@ -178,7 +244,9 @@ __all__ = [
     "ENV_API_KEY",
     "ENV_MAX_RETRIES",
     "ENV_TIMEOUT",
+    "ENV_TRUSTED_ORIGINS",
     "ENV_URL",
     "ENV_WORKSPACE_ID",
     "RuntimeConfig",
+    "url_origin",
 ]

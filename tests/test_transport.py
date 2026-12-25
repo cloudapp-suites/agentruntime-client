@@ -6,7 +6,9 @@ import httpx
 import pytest
 
 from apasara_agentruntime import (
+    APIError,
     AuthenticationError,
+    ConfigurationError,
     InternalServerError,
     NotFoundError,
     PermissionDeniedError,
@@ -207,3 +209,100 @@ def test_trace_context_injection_is_optional(monkeypatch):
     headers = {}
     inject_trace_context(headers)
     assert isinstance(headers, dict)
+
+
+def test_redirect_is_not_treated_as_success():
+    def handler(request):
+        return httpx.Response(
+            307, headers={"Location": "https://agentruntime.test/v2/other"}
+        )
+
+    transport, _, _ = make_transport(handler)
+    with pytest.raises(APIError) as excinfo:
+        transport.request("DELETE", "/v1/gateways/gw-1")
+    assert excinfo.value.status_code == 307
+
+
+def test_cross_origin_absolute_url_does_not_receive_the_platform_key():
+    seen = {}
+
+    def handler(request):
+        seen["headers"] = dict(request.headers)
+        return json_response({"ok": True})
+
+    transport, _, _ = make_transport(handler)
+    transport.request("GET", "https://other.test/v1/x")
+    assert "authorization" not in seen["headers"]
+
+    transport.request(
+        "GET", "https://other.test/v1/x", headers={"Authorization": "Bearer own"}
+    )
+    assert seen["headers"]["authorization"] == "Bearer own"
+
+
+def test_trusted_origin_receives_the_platform_key():
+    seen = {}
+
+    def handler(request):
+        seen["headers"] = dict(request.headers)
+        return json_response({"ok": True})
+
+    config = RuntimeConfig.resolve(
+        BASE_URL, API_KEY, env={}, trusted_origins=["https://other.test"]
+    )
+    transport = Transport(
+        config,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleeper=lambda seconds: None,
+    )
+    transport.request("GET", "https://other.test/v1/x")
+    assert seen["headers"]["authorization"] == f"Bearer {API_KEY}"
+
+
+def test_plain_http_module_endpoint_is_rejected_unless_insecure():
+    transport, _, _ = make_transport(lambda request: json_response({"ok": True}))
+    with pytest.raises(ConfigurationError, match="plain http"):
+        transport.request("GET", "http://other.test/v1/x")
+
+    config = RuntimeConfig.resolve(
+        BASE_URL,
+        API_KEY,
+        env={},
+        allow_insecure=True,
+        trusted_origins=["http://other.test"],
+    )
+    transport = Transport(
+        config,
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda r: json_response({"ok": True}))
+        ),
+        sleeper=lambda seconds: None,
+    )
+    assert transport.request("GET", "http://other.test/v1/x") == {"ok": True}
+
+
+def test_urls_with_embedded_credentials_are_rejected():
+    transport, _, _ = make_transport(lambda request: json_response({"ok": True}))
+    with pytest.raises(ConfigurationError, match="embed credentials"):
+        transport.request("GET", "https://user:pass@agentruntime.test/v1/x")
+
+
+def test_trusted_origins_are_validated_and_can_come_from_env():
+    with pytest.raises(ConfigurationError, match="trusted origin"):
+        RuntimeConfig.resolve(
+            BASE_URL, API_KEY, env={}, trusted_origins=["https://other.test/path"]
+        )
+    with pytest.raises(ConfigurationError, match="trusted origin"):
+        RuntimeConfig.resolve(BASE_URL, API_KEY, env={}, trusted_origins=["nope"])
+
+    config = RuntimeConfig.resolve(
+        BASE_URL,
+        API_KEY,
+        env={"AGENTRUNTIME_TRUSTED_ORIGINS": "https://tools.example.com, https://gw.example.com/"},
+    )
+    assert config.trusted_origins == (
+        "https://tools.example.com:443",
+        "https://gw.example.com:443",
+    )
+    assert config.is_trusted_url("https://tools.example.com/mcp")
+    assert not config.is_trusted_url("https://evil.example.com/mcp")

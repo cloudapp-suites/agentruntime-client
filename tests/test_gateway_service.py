@@ -306,12 +306,21 @@ def test_missing_target_id_is_rejected(make_runtime):
 
 def test_session_resolves_the_gateway_url(make_runtime):
     platform = platform_with(**{f"GET {BASE}/gw-1": dict(GATEWAY_PAYLOAD)})
-    runtime = make_runtime(platform)
+    runtime = make_runtime(platform, trusted_origins=["https://gw.test"])
 
     session = runtime.gateway.session("gw-1")
     assert session.url == "https://gw.test/mcp"
     assert session._headers["Authorization"] == "Bearer sk-test-key"
     assert session._headers["Accept"] == "application/json, text/event-stream"
+
+
+def test_resolved_gateway_on_an_untrusted_origin_gets_no_platform_key(make_runtime):
+    platform = platform_with(**{f"GET {BASE}/gw-1": dict(GATEWAY_PAYLOAD)})
+    runtime = make_runtime(platform)
+
+    session = runtime.gateway.session("gw-1")
+    assert session.url == "https://gw.test/mcp"
+    assert "Authorization" not in session._headers
 
 
 def test_session_headers_can_be_overridden(make_runtime):
@@ -346,3 +355,20 @@ def test_unopened_session_refuses_calls_and_closes_cleanly():
 
     with pytest.raises(ValidationError, match="gateway url is required"):
         GatewaySession("")
+
+
+def test_explicit_session_url_does_not_inherit_the_control_plane_key(make_runtime):
+    runtime = make_runtime()
+    session = runtime.gateway.session("gw-1", url="https://gw.test/mcp")
+    assert "Authorization" not in session._headers
+    assert session._headers["Accept"] == "application/json, text/event-stream"
+
+
+def test_session_url_must_be_https_unless_insecure_is_allowed(make_runtime):
+    runtime = make_runtime()
+    with pytest.raises(ConfigurationError, match="must use https"):
+        runtime.gateway.session("gw-1", url="http://gw.test/mcp")
+
+    insecure = make_runtime(allow_insecure=True)
+    session = insecure.gateway.session("gw-1", url="http://gw.test/mcp")
+    assert session.url == "http://gw.test/mcp"

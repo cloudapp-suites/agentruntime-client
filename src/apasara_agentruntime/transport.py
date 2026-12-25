@@ -13,11 +13,14 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, Mapping, Optional
+from urllib.parse import urlparse
 
 import httpx
 
 from .config import RuntimeConfig
 from .errors import (
+    APIError,
+    ConfigurationError,
     ConnectionError as SdkConnectionError,
     RequestTimeoutError,
     api_error_from_response,
@@ -168,9 +171,25 @@ class Transport:
         """
         upper = method.upper()
         url = self.resolve_url(path, base_url)
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ConfigurationError(
+                f"request URL must be an http(s) URL, got {url!r}"
+            )
+        if parsed.scheme == "http" and not self._config.allow_insecure:
+            raise ConfigurationError(
+                "plain http endpoints are rejected; pass allow_insecure=True "
+                "for local debugging"
+            )
+        if parsed.username or parsed.password:
+            raise ConfigurationError("request URL must not embed credentials")
         request_id = uuid.uuid4().hex
 
         request_headers: Dict[str, str] = dict(self._config.headers())
+        if not self._config.is_trusted_url(url):
+            # Platform credentials stay bound to the entry origin or explicitly
+            # trusted origins; cross-origin calls need their own credentials.
+            request_headers.pop("Authorization", None)
         request_headers["X-Request-ID"] = request_id
         if client_token:
             request_headers["X-Client-Token"] = client_token
@@ -211,7 +230,7 @@ class Transport:
                 self._sleep_backoff(attempt, None)
                 continue
 
-            if response.status_code < 400:
+            if 200 <= response.status_code < 300:
                 if raw:
                     return response
                 if not response.content:
@@ -224,6 +243,14 @@ class Transport:
                         response.text[:500],
                         request_id=response.headers.get("X-Request-ID", request_id),
                     ) from exc
+
+            if 300 <= response.status_code < 400:
+                raise APIError(
+                    f"unexpected redirect (HTTP {response.status_code}) from "
+                    f"{upper} {url}",
+                    status_code=response.status_code,
+                    request_id=response.headers.get("X-Request-ID", request_id),
+                )
 
             retry_after = _parse_retry_after(response)
             if (
